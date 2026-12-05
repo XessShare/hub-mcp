@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# ctl — Boxen (benannte tmux-Sessions) auf der Steuer-Box ctl01 verwalten.
+#
+#   ctl ls                 Boxen und laufende Sessions anzeigen
+#   ctl a <name>           an Box anhängen (startet sie im registrierten Ordner, falls nicht aktiv)
+#   ctl new <name> <dir>   Box registrieren (Ordner muss existieren)
+#   ctl rm <name>          Box austragen (beendet keine laufende Session)
+#   ctl st                 Git-Status aller Box-Ordner (read-only)
+#
+# Registry: ~/.config/ctl/boxes   Format pro Zeile: name=/pfad/zum/ordner
+# Von einem Client aus:  ssh -t ctl01 ctl a infra
+
+set -euo pipefail
+
+REG="${CTL_REGISTRY:-$HOME/.config/ctl/boxes}"
+PREFIX="box-"
+
+die() { echo "ctl: $*" >&2; exit 1; }
+need_tmux() { command -v tmux >/dev/null || die "tmux fehlt"; }
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "ungültiger Name '$1' (a-z, 0-9, -)"; }
+
+box_dir() {
+  [[ -f "$REG" ]] || return 1
+  local line
+  line=$(grep -E "^$1=" "$REG" | tail -n1) || return 1
+  printf '%s\n' "${line#*=}"
+}
+
+cmd_ls() {
+  echo "Registrierte Boxen ($REG):"
+  if [[ -s "$REG" ]]; then
+    while IFS='=' read -r name dir; do
+      [[ -z "$name" || "$name" == \#* ]] && continue
+      local state="aus"
+      if command -v tmux >/dev/null && tmux has-session -t "=$PREFIX$name" 2>/dev/null; then state="läuft"; fi
+      printf '  %-12s %-6s %s\n' "$name" "$state" "$dir"
+    done < "$REG"
+  else
+    echo "  (keine – 'ctl new <name> <dir>')"
+  fi
+}
+
+cmd_new() {
+  [[ $# -eq 2 ]] || die "Nutzung: ctl new <name> <dir>"
+  valid_name "$1"
+  local dir; dir=$(cd "$2" 2>/dev/null && pwd) || die "Ordner '$2' existiert nicht"
+  mkdir -p "$(dirname "$REG")"
+  touch "$REG"
+  if grep -qE "^$1=" "$REG"; then die "Box '$1' existiert bereits"; fi
+  printf '%s=%s\n' "$1" "$dir" >> "$REG"
+  echo "Box '$1' → $dir registriert"
+}
+
+cmd_rm() {
+  [[ $# -eq 1 ]] || die "Nutzung: ctl rm <name>"
+  valid_name "$1"
+  [[ -f "$REG" ]] || die "keine Registry"
+  cp "$REG" "$REG.bak"
+  grep -vE "^$1=" "$REG.bak" > "$REG" || true
+  echo "Box '$1' ausgetragen (Backup: $REG.bak)"
+}
+
+cmd_attach() {
+  [[ $# -eq 1 ]] || die "Nutzung: ctl a <name>"
+  valid_name "$1"; need_tmux
+  local s="$PREFIX$1" dir
+  if ! tmux has-session -t "=$s" 2>/dev/null; then
+    dir=$(box_dir "$1") || die "Box '$1' nicht registriert ('ctl ls')"
+    tmux new-session -d -s "$s" -c "$dir"
+  fi
+  if [[ -n "${TMUX:-}" ]]; then tmux switch-client -t "=$s"; else tmux attach-session -t "=$s"; fi
+}
+
+cmd_st() {
+  [[ -s "$REG" ]] || die "keine Boxen registriert"
+  while IFS='=' read -r name dir; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    printf '== %s (%s)\n' "$name" "$dir"
+    if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+      git -C "$dir" status -sb | head -n 8
+      git -C "$dir" log -1 --format='   letzter Commit: %cs %s' 2>/dev/null || true
+    else
+      echo "   (kein Git-Repo)"
+    fi
+  done < "$REG"
+}
+
+case "${1:-ls}" in
+  ls)     cmd_ls ;;
+  a|attach) shift; cmd_attach "$@" ;;
+  new)    shift; cmd_new "$@" ;;
+  rm)     shift; cmd_rm "$@" ;;
+  st|status) cmd_st ;;
+  -h|--help|help) sed -n '2,12p' "$0" ;;
+  *) die "unbekannter Befehl '$1' (ctl help)" ;;
+esac
